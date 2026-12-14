@@ -46,6 +46,7 @@ jobs:
 
       - name: Scan models
         run: |
+          set +e
           LABELS="-l repo=${GITHUB_REPOSITORY#*/} -l run=$GITHUB_RUN_ID -l ref=$GITHUB_REF_NAME"
           [ -n "${{ github.event.number }}" ] && LABELS="$LABELS -l pr=${{ github.event.number }}"
           bad=0
@@ -57,18 +58,26 @@ jobs:
             echo "::group::Scan $name"
             out=$(model-security scan "$@" $LABELS 2>&1); rc=$?
             echo "$out"; echo "::endgroup::"
-            if echo "$out" | grep -qE "Scan submission failed|Request error|Traceback|SCOPE_NOT_FOUND"; then
+            if echo "$out" | grep -qE "Scan submission failed|Request error|Traceback|SCOPE_NOT_FOUND|command not found"; then
               res="ERROR"; bad=1; echo "::error::$name scan error"
             elif [ $rc -eq 0 ]; then res="ALLOWED"
             else res="BLOCKED"; bad=1; echo "::error::$name BLOCKED by Prisma AIRS"; fi
             echo "| $name | $res |" >> "$GITHUB_STEP_SUMMARY"
           }
 
+          # each model folder
           for d in models/*/; do
             [ -d "$d" ] && scan "$d" --security-group-uuid "$SG_LOCAL" --model-path "$d"
           done
+          # loose files directly in models/ are scanned too (copied to a temp folder)
+          loose=$(find models -maxdepth 1 -type f ! -name ".gitkeep" 2>/dev/null)
+          if [ -n "$loose" ]; then
+            mkdir -p /tmp/loose && cp $loose /tmp/loose/
+            scan "models/ (loose files)" --security-group-uuid "$SG_LOCAL" --model-path /tmp/loose
+          fi
+          # Hugging Face models
           if [ -f models.txt ]; then
-            grep -vE '^\s*(#|$)' models.txt | while read -r url; do echo "$url"; done > /tmp/hf.txt
+            grep -vE '^\s*(#|$)' models.txt > /tmp/hf.txt
             while read -r url; do
               scan "$url" --security-group-uuid "$SG_HF" --model-uri "$url"
             done < /tmp/hf.txt
