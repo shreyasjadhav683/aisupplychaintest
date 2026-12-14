@@ -1,0 +1,76 @@
+name: AI model scan
+on:
+  pull_request:
+    paths: ["models/**", "models.txt"]
+  push:
+    branches: [main]
+    paths: ["models/**", "models.txt"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      MODEL_SECURITY_CLIENT_ID: ${{ secrets.MODEL_SECURITY_CLIENT_ID }}
+      MODEL_SECURITY_CLIENT_SECRET: ${{ secrets.MODEL_SECURITY_CLIENT_SECRET }}
+      TSG_ID: ${{ secrets.TSG_ID }}
+      MODEL_SECURITY_API_ENDPOINT: ${{ secrets.MODEL_SECURITY_API_ENDPOINT }}
+      MODEL_SECURITY_SCOPE_NAME: ${{ secrets.MODEL_SECURITY_SCOPE_NAME }}
+      SG_LOCAL: ${{ secrets.SG_LOCAL }}
+      SG_HF: ${{ secrets.SG_HF }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Prisma AIRS scanner
+        run: |
+          TOKEN=$(curl -s -X POST https://auth.apps.paloaltonetworks.com/oauth2/access_token \
+            -u "$MODEL_SECURITY_CLIENT_ID:$MODEL_SECURITY_CLIENT_SECRET" \
+            -d "grant_type=client_credentials&scope=tsg_id:$TSG_ID" | jq -r '.access_token // empty')
+          [ -n "$TOKEN" ] || { echo "::error::Could not get SCM token (check secrets / role)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          INDEX=$(curl -s -H "Authorization: Bearer $TOKEN" "$MODEL_SECURITY_API_ENDPOINT/mgmt/v1/pypi/authenticate" | jq -r '.url // empty')
+          [ -n "$INDEX" ] || INDEX=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" "$MODEL_SECURITY_API_ENDPOINT/mgmt/v1/pypi/authenticate" | jq -r '.url // empty')
+          [ -n "$INDEX" ] || { echo "::error::Could not get package index URL"; exit 1; }
+          echo "::add-mask::$INDEX"
+          pip install -q "model-security-client[all]" --extra-index-url "$INDEX"
+          model-security --version
+
+      - name: Scan models
+        run: |
+          LABELS="-l repo=${GITHUB_REPOSITORY#*/} -l run=$GITHUB_RUN_ID -l ref=$GITHUB_REF_NAME"
+          [ -n "${{ github.event.number }}" ] && LABELS="$LABELS -l pr=${{ github.event.number }}"
+          bad=0
+          echo "| Model | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+          scan() {   # name, args...
+            local name="$1"; shift
+            echo "::group::Scan $name"
+            out=$(model-security scan "$@" $LABELS 2>&1); rc=$?
+            echo "$out"; echo "::endgroup::"
+            if echo "$out" | grep -qE "Scan submission failed|Request error|Traceback|SCOPE_NOT_FOUND"; then
+              res="ERROR"; bad=1; echo "::error::$name scan error"
+            elif [ $rc -eq 0 ]; then res="ALLOWED"
+            else res="BLOCKED"; bad=1; echo "::error::$name BLOCKED by Prisma AIRS"; fi
+            echo "| $name | $res |" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          for d in models/*/; do
+            [ -d "$d" ] && scan "$d" --security-group-uuid "$SG_LOCAL" --model-path "$d"
+          done
+          if [ -f models.txt ]; then
+            grep -vE '^\s*(#|$)' models.txt | while read -r url; do echo "$url"; done > /tmp/hf.txt
+            while read -r url; do
+              scan "$url" --security-group-uuid "$SG_HF" --model-uri "$url"
+            done < /tmp/hf.txt
+          fi
+          exit $bad
