@@ -44,7 +44,7 @@ jobs:
           pip install -q "model-security-client[all]" --extra-index-url "$INDEX"
           model-security --version
 
-      - name: Scan models
+            - name: Scan models
         run: |
           set +e
           LABELS="-l repo=${GITHUB_REPOSITORY#*/} -l run=$GITHUB_RUN_ID -l ref=$GITHUB_REF_NAME"
