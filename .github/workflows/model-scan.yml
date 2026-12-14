@@ -1,10 +1,10 @@
 name: AI model scan
 on:
   pull_request:
-    paths: ["models/**", "models.txt"]
+    paths: ["models/**", "models.txt", ".github/workflows/model-scan.yml"]
   push:
     branches: [main]
-    paths: ["models/**", "models.txt"]
+    paths: ["models/**", "models.txt", ".github/workflows/model-scan.yml"]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +21,7 @@ jobs:
       MODEL_SECURITY_SCOPE_NAME: ${{ secrets.MODEL_SECURITY_SCOPE_NAME }}
       SG_LOCAL: ${{ secrets.SG_LOCAL }}
       SG_HF: ${{ secrets.SG_HF }}
+      PR_NUMBER: ${{ github.event.number }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,16 +31,26 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check secrets are set
+        run: |
+          missing=0
+          for v in MODEL_SECURITY_CLIENT_ID MODEL_SECURITY_CLIENT_SECRET TSG_ID MODEL_SECURITY_API_ENDPOINT MODEL_SECURITY_SCOPE_NAME SG_LOCAL SG_HF; do
+            if [ -z "${!v}" ]; then echo "::error::Secret $v is empty or missing"; missing=1; fi
+          done
+          exit $missing
+
       - name: Install Prisma AIRS scanner
         run: |
           TOKEN=$(curl -s -X POST https://auth.apps.paloaltonetworks.com/oauth2/access_token \
             -u "$MODEL_SECURITY_CLIENT_ID:$MODEL_SECURITY_CLIENT_SECRET" \
             -d "grant_type=client_credentials&scope=tsg_id:$TSG_ID" | jq -r '.access_token // empty')
-          [ -n "$TOKEN" ] || { echo "::error::Could not get SCM token (check secrets / role)"; exit 1; }
+          if [ -z "$TOKEN" ]; then echo "::error::Could not get SCM token (check client ID/secret/TSG and role)"; exit 1; fi
           echo "::add-mask::$TOKEN"
           INDEX=$(curl -s -H "Authorization: Bearer $TOKEN" "$MODEL_SECURITY_API_ENDPOINT/mgmt/v1/pypi/authenticate" | jq -r '.url // empty')
-          [ -n "$INDEX" ] || INDEX=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" "$MODEL_SECURITY_API_ENDPOINT/mgmt/v1/pypi/authenticate" | jq -r '.url // empty')
-          [ -n "$INDEX" ] || { echo "::error::Could not get package index URL"; exit 1; }
+          if [ -z "$INDEX" ]; then
+            INDEX=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" "$MODEL_SECURITY_API_ENDPOINT/mgmt/v1/pypi/authenticate" | jq -r '.url // empty')
+          fi
+          if [ -z "$INDEX" ]; then echo "::error::Could not get package index URL (check MODEL_SECURITY_API_ENDPOINT)"; exit 1; fi
           echo "::add-mask::$INDEX"
           pip install -q "model-security-client[all]" --extra-index-url "$INDEX"
           model-security --version
@@ -48,34 +59,36 @@ jobs:
         run: |
           set +e
           LABELS="-l repo=${GITHUB_REPOSITORY#*/} -l run=$GITHUB_RUN_ID -l ref=$GITHUB_REF_NAME"
-          [ -n "${{ github.event.number }}" ] && LABELS="$LABELS -l pr=${{ github.event.number }}"
+          if [ -n "$PR_NUMBER" ]; then LABELS="$LABELS -l pr=$PR_NUMBER"; fi
           bad=0
           echo "| Model | Result |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
 
-          scan() {   # name, args...
+          scan() {
             local name="$1"; shift
             echo "::group::Scan $name"
             out=$(model-security scan "$@" $LABELS 2>&1); rc=$?
             echo "$out"; echo "::endgroup::"
             if echo "$out" | grep -qE "Scan submission failed|Request error|Traceback|SCOPE_NOT_FOUND|command not found"; then
               res="ERROR"; bad=1; echo "::error::$name scan error"
-            elif [ $rc -eq 0 ]; then res="ALLOWED"
-            else res="BLOCKED"; bad=1; echo "::error::$name BLOCKED by Prisma AIRS"; fi
+            elif [ $rc -eq 0 ]; then
+              res="ALLOWED"
+            else
+              res="BLOCKED"; bad=1; echo "::error::$name BLOCKED by Prisma AIRS"
+            fi
             echo "| $name | $res |" >> "$GITHUB_STEP_SUMMARY"
           }
 
-          # each model folder
           for d in models/*/; do
-            [ -d "$d" ] && scan "$d" --security-group-uuid "$SG_LOCAL" --model-path "$d"
+            if [ -d "$d" ]; then scan "$d" --security-group-uuid "$SG_LOCAL" --model-path "$d"; fi
           done
-          # loose files directly in models/ are scanned too (copied to a temp folder)
+
           loose=$(find models -maxdepth 1 -type f ! -name ".gitkeep" 2>/dev/null)
           if [ -n "$loose" ]; then
             mkdir -p /tmp/loose && cp $loose /tmp/loose/
-            scan "models/ (loose files)" --security-group-uuid "$SG_LOCAL" --model-path /tmp/loose
+            scan "models (loose files)" --security-group-uuid "$SG_LOCAL" --model-path /tmp/loose
           fi
-          # Hugging Face models
+
           if [ -f models.txt ]; then
             grep -vE '^\s*(#|$)' models.txt > /tmp/hf.txt
             while read -r url; do
